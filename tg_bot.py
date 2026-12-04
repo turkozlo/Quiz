@@ -13,8 +13,16 @@ import config
 
 
 # Настройка логирования
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger(__name__)
+
+# Параметры перезапуска polling
+RECONNECT_DELAY_START = 1.0    # первая пауза перед повтором, сек
+RECONNECT_DELAY_MAX = 60.0     # максимальная пауза между попытками, сек
+STABLE_CONNECTION_SECONDS = 60.0  # если связь держалась дольше — сбрасываем backoff
 
 # Инициализация бота и диспетчера
 bot = Bot(token=config.TG_API_KEY)
@@ -161,9 +169,56 @@ async def default_handler(message: types.Message, state: FSMContext):
 
 # Запуск
 async def main():
-    await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("Запуск бота...")
-    await dp.start_polling(bot)
+    """Запускает polling и перезапускает его при любых сбоях сети/сервиса."""
+    global bot
+
+    loop = asyncio.get_running_loop()
+    delay = RECONNECT_DELAY_START
+
+    while True:
+        connected_at = None
+        try:
+            # Вебхук удаляем «мягко»: если Telegram недоступен,
+            # это не должно мешать запуску polling.
+            try:
+                await bot.delete_webhook(drop_pending_updates=True)
+            except Exception as err:
+                logger.warning(
+                    "Telegram: не удалось удалить вебхук (%s: %s), продолжаем",
+                    type(err).__name__, err,
+                )
+
+            logger.info("Запуск бота...")
+            connected_at = loop.time()
+            await dp.start_polling(bot)
+
+            # start_polling штатно возвращается только при остановке
+            logger.info("Telegram: polling остановлен")
+            await bot.session.close()
+            return
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as err:
+            logger.error(
+                "Telegram: сбой polling (%s: %s). Повтор через %.1f с",
+                type(err).__name__, err, delay,
+            )
+
+            # Пересоздаём бота, чтобы получить чистую HTTP-сессию
+            try:
+                await bot.session.close()
+            except Exception:
+                logger.debug("Telegram: ошибка при закрытии сессии", exc_info=True)
+            bot = Bot(token=config.TG_API_KEY)
+
+            # Если polling работал долго — начинаем backoff заново
+            if connected_at is not None and loop.time() - connected_at >= STABLE_CONNECTION_SECONDS:
+                delay = RECONNECT_DELAY_START
+
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECONNECT_DELAY_MAX)
 
 if __name__ == "__main__":
     asyncio.run(main())
